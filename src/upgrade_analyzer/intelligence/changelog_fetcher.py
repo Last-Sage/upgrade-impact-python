@@ -14,11 +14,6 @@ from upgrade_analyzer.models import ChangelogEntry
 
 logger = logging.getLogger(__name__)
 
-# Rate limit tracking
-_last_github_request: float = 0
-_github_request_count: int = 0
-_github_rate_limit_reset: float = 0
-
 
 class ChangelogFetcher:
     """Fetches changelogs from various sources with rate limiting."""
@@ -31,6 +26,11 @@ class ChangelogFetcher:
         """
         self.offline = offline
         self.cache = get_cache()
+        
+        # Rate limit tracking (per-instance for thread safety)
+        self._last_github_request: float = 0
+        self._github_request_count: int = 0
+        self._github_rate_limit_reset: float = 0
         
         # Configure GitHub authentication if available
         self.github_token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
@@ -57,33 +57,31 @@ class ChangelogFetcher:
         Returns:
             True if we can proceed, False if rate limited
         """
-        global _last_github_request, _github_request_count, _github_rate_limit_reset
-        
         now = time.time()
         
         # If we hit rate limit, check if it's reset
-        if _github_rate_limit_reset > now:
-            wait_time = _github_rate_limit_reset - now
+        if self._github_rate_limit_reset > now:
+            wait_time = self._github_rate_limit_reset - now
             logger.warning(f"GitHub rate limit reached. Reset in {wait_time:.0f}s")
             
             # Only wait if it's a short time
             if wait_time < 60:
                 time.sleep(wait_time + 1)
-                _github_request_count = 0
+                self._github_request_count = 0
             else:
                 return False
         
         # Limit to 30 requests per minute for unauthenticated
         max_requests = 5000 if self.github_token else 30
         
-        if _github_request_count >= max_requests:
-            if now - _last_github_request < 60:
+        if self._github_request_count >= max_requests:
+            if now - self._last_github_request < 60:
                 logger.warning("Rate limiting GitHub requests")
                 return False
-            _github_request_count = 0
+            self._github_request_count = 0
         
-        _github_request_count += 1
-        _last_github_request = now
+        self._github_request_count += 1
+        self._last_github_request = now
         
         return True
     
@@ -93,13 +91,11 @@ class ChangelogFetcher:
         Args:
             response: HTTP response
         """
-        global _github_rate_limit_reset
-        
         remaining = response.headers.get("X-RateLimit-Remaining")
         reset_time = response.headers.get("X-RateLimit-Reset")
         
         if remaining == "0" and reset_time:
-            _github_rate_limit_reset = float(reset_time)
+            self._github_rate_limit_reset = float(reset_time)
             logger.warning(f"GitHub rate limit exhausted. Reset at {reset_time}")
     
     def fetch_changelog(

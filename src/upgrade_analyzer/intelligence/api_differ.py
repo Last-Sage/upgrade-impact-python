@@ -191,28 +191,31 @@ class APIDiffer:
             # Extract and load with griffe
             with tempfile.TemporaryDirectory() as tmpdir:
                 tmppath = Path(tmpdir)
+                extract_dir = tmppath / "extracted"
+                extract_dir.mkdir(parents=True, exist_ok=True)
                 
                 # Save and extract
                 if download_url.endswith(".whl"):
                     wheel_path = tmppath / "package.whl"
                     wheel_path.write_bytes(response.content)
                     
-                    # Extract wheel
+                    # Extract wheel safely (prevent Zip Slip)
                     with zipfile.ZipFile(wheel_path, "r") as zf:
-                        zf.extractall(tmppath / "extracted")
+                        self._safe_extract_zip(zf, extract_dir)
                     
                     # Find package directory
-                    package_dir = self._find_package_dir(tmppath / "extracted", package_name)
+                    package_dir = self._find_package_dir(extract_dir, package_name)
                     
                 elif download_url.endswith(".tar.gz"):
                     import tarfile
                     tar_path = tmppath / "package.tar.gz"
                     tar_path.write_bytes(response.content)
                     
+                    # Extract tarball safely (prevent Zip Slip)
                     with tarfile.open(tar_path, "r:gz") as tf:
-                        tf.extractall(tmppath / "extracted")
+                        self._safe_extract_tar(tf, extract_dir)
                     
-                    package_dir = self._find_package_dir(tmppath / "extracted", package_name)
+                    package_dir = self._find_package_dir(extract_dir, package_name)
                 else:
                     return None
                 
@@ -261,6 +264,64 @@ class APIDiffer:
                             return subpath
         
         return None
+    
+    def _safe_extract_zip(self, zf: zipfile.ZipFile, target_dir: Path) -> None:
+        """Safely extract zip file, preventing Zip Slip attacks.
+        
+        Args:
+            zf: ZipFile object
+            target_dir: Target extraction directory
+        """
+        target_dir = target_dir.resolve()
+        
+        for member in zf.namelist():
+            # Resolve the target path
+            member_path = (target_dir / member).resolve()
+            
+            # Verify the path is within target directory
+            try:
+                member_path.relative_to(target_dir)
+            except ValueError:
+                logger.warning(f"Skipping potentially malicious path: {member}")
+                continue
+            
+            # Extract the member
+            if member.endswith("/"):
+                member_path.mkdir(parents=True, exist_ok=True)
+            else:
+                member_path.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(member) as source, open(member_path, "wb") as dest:
+                    dest.write(source.read())
+    
+    def _safe_extract_tar(self, tf, target_dir: Path) -> None:
+        """Safely extract tar file, preventing Zip Slip attacks.
+        
+        Args:
+            tf: TarFile object
+            target_dir: Target extraction directory
+        """
+        import tarfile
+        target_dir = target_dir.resolve()
+        
+        for member in tf.getmembers():
+            # Resolve the target path
+            member_path = (target_dir / member.name).resolve()
+            
+            # Verify the path is within target directory
+            try:
+                member_path.relative_to(target_dir)
+            except ValueError:
+                logger.warning(f"Skipping potentially malicious path: {member.name}")
+                continue
+            
+            # Extract the member safely
+            if member.isdir():
+                member_path.mkdir(parents=True, exist_ok=True)
+            elif member.isfile():
+                member_path.parent.mkdir(parents=True, exist_ok=True)
+                with tf.extractfile(member) as source, open(member_path, "wb") as dest:
+                    if source:
+                        dest.write(source.read())
     
     def _detect_changes(
         self,
